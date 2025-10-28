@@ -1,0 +1,385 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Pixel Hero — Platformer (OG-style)</title>
+<style>
+  :root{ --bg:#7ec0ff; --ground:#3a7b2a; --accent:#ffd23f; }
+  html,body{height:100%;margin:0;background:var(--bg);font-family:monospace}
+  #gameWrap{display:flex;gap:16px;align-items:flex-start;padding:12px}
+  canvas{background:linear-gradient(#9ee7ff, #7ec0ff);image-rendering:pixelated;border:6px solid #222}
+  #ui{max-width:320px}
+  button{margin-top:8px;padding:8px 12px;border-radius:6px;border:0;background:#222;color:#fff;cursor:pointer}
+  .small{font-size:13px;color:#222}
+  h1{margin:0 0 8px 0;font-size:18px}
+  .info{background:#fff;padding:8px;border-radius:8px}
+</style>
+</head>
+<body>
+<div id="gameWrap">
+  <div>
+    <canvas id="game" width="640" height="360"></canvas>
+    <div style="display:flex;gap:8px;margin-top:6px">
+      <button id="restart">Restart</button>
+      <button id="download">Download HTML</button>
+      <div class="small" style="align-self:center">Keys: ← → to move • ↑ / Space to jump</div>
+    </div>
+  </div>
+  <div id="ui">
+    <h1>Pixel Hero — level 1</h1>
+    <div class="info">
+      <div>Score: <span id="score">0</span></div>
+      <div>Lives: <span id="lives">3</span></div>
+      <div>Coins: <span id="coins">0</span></div>
+      <div id="message" style="margin-top:6px;color:#444"></div>
+    </div>
+    <p class="small">Paste this full HTML into a free host (CodePen/Neocities/GitHub Pages). Click "Download HTML" to save a copy.</p>
+  </div>
+</div>
+
+<script>
+/* Simple OG-style platformer in a single file.
+   Controls: Left/Right arrows. Up or Space to jump.
+   Collect coins, avoid enemies, reach the flag to win.
+*/
+
+// Canvas & context
+const canvas = document.getElementById('game'), ctx = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+// UI
+const scoreEl = document.getElementById('score'), coinsEl = document.getElementById('coins'),
+      livesEl = document.getElementById('lives'), msgEl = document.getElementById('message');
+
+document.getElementById('restart').onclick = () => init();
+document.getElementById('download').onclick = downloadHTML;
+
+// Simple pixel scaling (optional)
+ctx.imageSmoothingEnabled = false;
+
+// Level map (0 empty, 1 ground block, 2 coin, 3 enemy spawn, 4 flag/goal)
+const LEVEL = [
+  "                                                                                ",
+  "                                                                                ",
+  "                                                                                ",
+  "                                                                                ",
+  "                                                                                ",
+  "                                                                                ",
+  "                               2                                                ",
+  "                     1    1   111                   2                          ",
+  "            2       111111111111111         1  1  1111      2                 ",
+  "         111111       1    1         11111111111111111111111   2              ",
+  "111111111111111111111111111111111111111111111111111111111111111111111111111111"
+];
+
+// tile size (in pixels)
+const TS = 32;
+
+// Entities container
+let player, camera, coins, enemies, blocks, levelWidth;
+let keys = {}, score = 0, coinsCount = 0, lives = 3;
+let lastTimestamp = 0, gameOver = false, levelComplete = false;
+
+// Input
+addEventListener('keydown', e => { keys[e.code] = true; if (["ArrowUp","Space"].includes(e.code)) e.preventDefault(); });
+addEventListener('keyup', e => keys[e.code] = false);
+
+// Helpers
+function rectsOverlap(a,b){ return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y; }
+function clamp(v,a,b){return Math.max(a,Math.min(b,v));}
+
+// Init / reset
+function init(){
+  score = 0; coinsCount = 0; lives = 3; gameOver=false; levelComplete=false;
+  msgEl.textContent = '';
+  // parse level into blocks/coins/enemies
+  blocks=[]; coins=[]; enemies=[];
+  for(let r=0;r<LEVEL.length;r++){
+    for(let c=0;c<LEVEL[r].length;c++){
+      const ch = LEVEL[r][c];
+      const x = c*TS, y = r*TS;
+      if(ch === '1') blocks.push({x,y,w:TS,h:TS});
+      if(ch === '2') coins.push({x:(c+0.25)*TS,y:(r+0.2)*TS,w:TS*0.5,h:TS*0.5, collected:false});
+      if(ch === '3') enemies.push({x,y,w:TS*0.9,h:TS*0.9,vx:-40,dir:-1,alive:true});
+      if(ch === '4') blocks.push({x,y-TS,w:TS,h:TS,goal:true});
+    }
+  }
+  levelWidth = LEVEL[0].length * TS;
+
+  // Add a simple enemy and set a flag at the end
+  enemies.push({x: (LEVEL[0].length-8)*TS, y:(LEVEL.length-2)*TS-TS*0.9, w:TS*0.9, h:TS*0.9, vx:-30, dir:-1, alive:true});
+
+  // Player
+  player = {
+    x: TS*2, y:(LEVEL.length-3)*TS - TS*0.5,
+    w:TS*0.8, h:TS*0.95,
+    vx:0, vy:0, speed:160, jump: -360, onGround:false
+  };
+
+  camera = {x:0, y:0, w:W, h:H};
+
+  updateUI();
+  lastTimestamp = performance.now();
+  requestAnimationFrame(loop);
+}
+
+// Physics & collisions
+function worldCollide(entity, dx, dy){
+  // check blocks collision with predicted movement
+  const future = {x: entity.x+dx, y: entity.y+dy, w:entity.w, h:entity.h};
+  let collided = {left:false,right:false,top:false,bottom:false,block:null};
+  for(const b of blocks){
+    if(rectsOverlap(future,b)){
+      // compute separate axis correction (AABB)
+      const overlapX = (entity.x + entity.w/2) - (b.x + b.w/2);
+      const overlapY = (entity.y + entity.h/2) - (b.y + b.h/2);
+      const halfWidths = entity.w/2 + b.w/2;
+      const halfHeights = entity.h/2 + b.h/2;
+      const oX = halfWidths - Math.abs(overlapX);
+      const oY = halfHeights - Math.abs(overlapY);
+      if(oX < oY){
+        if(overlapX > 0){ // entity is to right -> push right
+          entity.x += oX;
+          collided.left=true;
+        } else {
+          entity.x -= oX;
+          collided.right=true;
+        }
+      } else {
+        if(overlapY > 0){
+          entity.y += oY;
+          collided.top=true;
+        } else {
+          entity.y -= oY;
+          collided.bottom=true;
+        }
+      }
+      collided.block = b;
+    }
+  }
+  return collided;
+}
+
+// Game loop
+function loop(ts){
+  const dt = Math.min(0.033, (ts - lastTimestamp)/1000);
+  lastTimestamp = ts;
+  step(dt);
+  render();
+  if(!gameOver) requestAnimationFrame(loop);
+}
+
+// Step
+function step(dt){
+  // Player controls
+  if(levelComplete || gameOver) return;
+  let ax = 0;
+  if(keys['ArrowLeft'] || keys['KeyA']) ax = -1;
+  if(keys['ArrowRight'] || keys['KeyD']) ax = 1;
+  player.vx = ax * player.speed;
+
+  // jump
+  if((keys['ArrowUp'] || keys['Space'] || keys['KeyW']) && player.onGround){
+    player.vy = player.jump;
+    player.onGround = false;
+  }
+
+  // gravity
+  player.vy += 900 * dt;
+
+  // apply movement
+  player.x += player.vx * dt;
+  const colX = worldCollide(player,0,0);
+  // horizontal collisions already handled inside worldCollide adjustments
+
+  player.y += player.vy * dt;
+  const colY = worldCollide(player,0,0);
+
+  // if landed
+  if(colY.bottom){
+    player.vy = 0;
+    player.onGround = true;
+  } else {
+    player.onGround = false;
+  }
+
+  // coins collection
+  for(const c of coins){
+    if(!c.collected && rectsOverlap(player,c)){
+      c.collected = true; score += 100; coinsCount++; updateUI();
+    }
+  }
+
+  // enemies
+  for(const e of enemies){
+    if(!e.alive) continue;
+    // simple patrolling
+    e.x += e.vx * dt;
+    // reverse when hitting world edges or blocks
+    if(e.x < 0 || e.x + e.w > levelWidth) { e.vx *= -1; e.dir *= -1; }
+    // basic collision with blocks (reverse)
+    for(const b of blocks){
+      if(rectsOverlap(e,b)){
+        e.vx *= -1;
+        e.dir *= -1;
+        e.x += e.vx * dt * 2;
+      }
+    }
+    // collision with player
+    if(rectsOverlap(player,e)){
+      if(player.vy > 0 && player.y + player.h - e.y < 18){ // stomp
+        e.alive = false; player.vy = player.jump * 0.6; score += 250; updateUI();
+      } else {
+        // hurt player
+        hurtPlayer();
+      }
+    }
+  }
+
+  // goal detection: if player reaches rightmost area (flag)
+  if(player.x > levelWidth - TS*4){
+    levelComplete = true; msgEl.textContent = 'Level complete! You win 🎉';
+  }
+
+  // camera follow
+  camera.x = clamp(player.x - W/2 + player.w/2, 0, Math.max(0, levelWidth - W));
+}
+
+// Hurt handling
+let invuln = 0;
+function hurtPlayer(){
+  if(invuln > 0) return;
+  lives--; updateUI();
+  invuln = 1.2;
+  player.x = Math.max(TS, player.x - 40);
+  player.vy = -180;
+  if(lives <= 0){
+    gameOver = true;
+    msgEl.textContent = 'Game Over — press Restart';
+  } else {
+    msgEl.textContent = 'Ouch! Lost a life';
+    setTimeout(()=>msgEl.textContent='',1200);
+  }
+  // reduce invulnerability over time
+  const tickInv = (t)=>{
+    if(invuln <= 0) return;
+    invuln -= 0.016;
+    requestAnimationFrame(tickInv);
+  };
+  requestAnimationFrame(tickInv);
+}
+
+function updateUI(){
+  scoreEl.textContent = score;
+  coinsEl.textContent = coinsCount;
+  livesEl.textContent = lives;
+}
+
+// Render
+function render(){
+  // clear
+  ctx.clearRect(0,0,W,H);
+
+  // sky gradient already in CSS background; draw back parallax
+  ctx.fillStyle = '#7aa7ff';
+  ctx.fillRect(0,0,W,H);
+
+  // draw ground tiles
+  ctx.save();
+  ctx.translate(-camera.x, -camera.y);
+
+  // draw ground blocks
+  for(const b of blocks){
+    if(b.goal){
+      // flag pole
+      ctx.fillStyle = '#333';
+      ctx.fillRect(b.x + TS*0.75, b.y - TS*1.6, 4, TS*1.6);
+      ctx.fillStyle = '#ff3333';
+      ctx.beginPath();
+      ctx.moveTo(b.x + TS*0.76, b.y - TS*1.6);
+      ctx.lineTo(b.x + TS*0.76 + TS*0.8, b.y - TS*1.4);
+      ctx.lineTo(b.x + TS*0.76, b.y - TS*1.2);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.fillStyle = '#886633';
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    // grass top
+    ctx.fillStyle = '#3a7b2a';
+    ctx.fillRect(b.x, b.y, b.w, 6);
+  }
+
+  // coins
+  for(const c of coins){
+    if(c.collected) continue;
+    ctx.fillStyle = '#ffd23f';
+    ctx.beginPath();
+    const cx = c.x + c.w/2, cy = c.y + c.h/2;
+    ctx.ellipse(cx, cy, c.w*0.45, c.h*0.45, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = '#ffecb3';
+    ctx.fillRect(cx-3, cy-6, 6, 10);
+  }
+
+  // enemies
+  for(const e of enemies){
+    if(!e.alive) continue;
+    ctx.save();
+    ctx.translate(e.x + e.w/2, e.y + e.h/2);
+    ctx.fillStyle = '#b24d4d';
+    ctx.fillRect(-e.w/2, -e.h/2, e.w, e.h);
+    // eyes
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(-e.w/4, -e.h/6, e.w*0.15, e.h*0.15);
+    ctx.fillRect(e.w*0.1, -e.h/6, e.w*0.15, e.h*0.15);
+    ctx.restore();
+  }
+
+  // player
+  ctx.save();
+  ctx.translate(player.x, player.y);
+  // invulnerability blink
+  if(invuln > 0 && Math.floor(performance.now()/80) % 2 === 0) { ctx.globalAlpha = 0.35; }
+  // body
+  ctx.fillStyle = '#2b6bd6';
+  ctx.fillRect(0,0,player.w,player.h);
+  // hat / head
+  ctx.fillStyle = '#d64444';
+  ctx.fillRect(0, -6, player.w, 8);
+  // eye
+  ctx.fillStyle = '#fff';
+  ctx.fillRect(player.w*0.55, player.h*0.25, 4, 4);
+  ctx.restore();
+
+  ctx.restore();
+
+  // HUD overlay (score)
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(8,8,160,40);
+  ctx.fillStyle = '#fff';
+  ctx.font = '14px monospace';
+  ctx.fillText('Score: ' + score, 14, 28);
+}
+
+// Download page as HTML helper
+function downloadHTML(){
+  // build the full HTML by serializing the current document's outerHTML
+  const doctype = "<!doctype html>\n";
+  const html = document.documentElement.outerHTML;
+  const blob = new Blob([doctype + html], {type: 'text/html'});
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = 'pixel-hero.html';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
+}
+
+// start
+init();
+</script>
+</body>
+</html>
